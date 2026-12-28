@@ -1,0 +1,4 @@
+state/*.json
+last_scan.json
+__pycache__/
+.env
