@@ -5,4 +5,5 @@ __pycache__/
 data/
 # keep summarized results in docs/; raw json can be regenerated
 backtest_results.json
+docs/backtest_results.json
 .pytest_cache/

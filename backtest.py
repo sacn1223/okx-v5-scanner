@@ -794,8 +794,10 @@ def run_window(
                     ready = bool(scored.get("can_reach_formal") and f_eval.get("ready"))
                     maybe_take(version, {"ready": ready, "setup": setup, "watchlist": scored.get("band") == "WATCHLIST"})
 
-            # WAITING_ENTRY: 65+ with poor entry, recheck on later 5m closes. Original SL/TP kept.
-            if setup and float(setup.get("composite_score") or 0) >= 65 and not f_eval.get("ready"):
+            # WAITING_ENTRY: 65+ with a poor entry only. Recheck later 5m closes. Original SL/TP kept.
+            chase = str(setup.get("anti_chase_grade") or "normal")
+            poor_entry = chase in {"wait", "penalty"} or (not setup.get("rr_ok") and float(setup.get("composite_score") or 0) >= 65)
+            if setup and float(setup.get("composite_score") or 0) >= 65 and (not f_eval.get("ready")) and poor_entry:
                 wait_n["V5-E-waiting"] += 1
                 for wait_min, bucket in wait_tests.items():
                     chosen = None
@@ -860,7 +862,7 @@ def run_window(
                         atr=float(h1.get("atr") or 0.0),
                         split_ok=bool(split.get("feasible")),
                     )
-                    trade.update({"instId": inst, "side": setup.get("side"), "mode": setup.get("mode"), "regime": v5e_regime, "quarter": window["name"]})
+                    trade.update({"instId": inst, "side": setup.get("side"), "mode": setup.get("mode"), "regime": v5e_regime, "quarter": window["name"], "fill_ts": fill_ts, "fill_px": fill_px})
                     trades[version].append(trade)
                     signals[version] += 1
                     events = trade.get("events") or []
@@ -891,7 +893,7 @@ def run_window(
                         trades["V5-E-risk"].append(taken_fixed)
                         signals["V5-E-risk"] += 1
 
-    # Combined: filled after isolated comparison in main(); placeholder uses fixed until then.
+    # Combined placeholder; main() rebuilds it from parts that passed Q2+Q3 only.
     trades["V5-E-combined"] = list(trades["V5-D-fixed"])
     signals["V5-E-combined"] = signals["V5-D-fixed"]
 
@@ -905,6 +907,7 @@ def run_window(
         summaries[name]["by_side"] = _bucket_stats(trades[name], "side")
         summaries[name]["by_regime"] = _bucket_stats(trades[name], "regime")
         summaries[name]["by_month"] = _bucket_stats(trades[name], "month")
+        summaries[name]["_trades"] = trades[name]
 
     return {
         "window": window["name"],
@@ -972,6 +975,48 @@ def pick_combined(window_results: list[dict[str, Any]]) -> list[str]:
     return chosen
 
 
+def apply_combined(window_results: list[dict[str, Any]], parts: list[str]) -> None:
+    use_exit_b = "V5-E-exit-B" in parts
+    use_risk = "V5-E-risk" in parts
+    for row in window_results:
+        summaries = row.get("summaries") or {}
+        src = "V5-E-exit-B" if use_exit_b else "V5-D-fixed"
+        trades = list((summaries.get(src) or {}).get("_trades") or [])
+        if use_risk:
+            allowed = {
+                (t.get("instId"), t.get("fill_ts"), t.get("side"))
+                for t in ((summaries.get("V5-E-risk") or {}).get("_trades") or [])
+            }
+            trades = [t for t in trades if (t.get("instId"), t.get("fill_ts"), t.get("side")) in allowed]
+        days = float(row.get("days") or 1.0)
+        summaries["V5-E-combined"] = summarize(trades, days, len(trades), opportunities=len(trades), scans=int(row.get("scans") or 0))
+        summaries["V5-E-combined"]["_trades"] = trades
+        row["summaries"] = summaries
+
+
+def exclude_best(window_results: list[dict[str, Any]], version: str) -> dict[str, Any]:
+    by_window = []
+    coin_r: dict[str, float] = defaultdict(float)
+    all_trades: list[dict[str, Any]] = []
+    for row in window_results:
+        trades = list(((row.get("summaries") or {}).get(version) or {}).get("_trades") or [])
+        counted = [t for t in trades if t.get("r") is not None and not t.get("ambiguous")]
+        by_window.append((row.get("window"), sum(float(t["r"]) for t in counted), counted))
+        all_trades.extend(counted)
+        for t in counted:
+            coin_r[str(t.get("instId"))] += float(t["r"])
+    best_q = max(by_window, key=lambda item: item[1])[0] if by_window else None
+    best_coin = max(coin_r, key=coin_r.get) if coin_r else None
+    without_q = [t for name, _, trades in by_window if name != best_q for t in trades]
+    without_c = [t for t in all_trades if t.get("instId") != best_coin]
+    return {
+        "best_quarter": best_q,
+        "excluding_best_quarter": summarize(without_q, 1.0, len(without_q), opportunities=len(without_q)),
+        "best_coin": best_coin,
+        "excluding_best_coin": summarize(without_c, 1.0, len(without_c), opportunities=len(without_c)),
+    }
+
+
 def stress_from_trades(window_results: list[dict[str, Any]]) -> dict[str, Any]:
     # Stress is reported as unavailable at trade-list level unless the engine stored raw trades.
     return {
@@ -994,8 +1039,10 @@ def main() -> int:
         print("window", window["name"], flush=True)
         results.append(run_window(window, market, cfg, cost_pct=COST * cost_mult, delay_bars=delay_bars))
     combined_parts = pick_combined(results)
+    apply_combined(results, combined_parts)
     versions = list((results[0].get("summaries") or {}).keys()) if results else []
     pooled_table = {name: pooled(results, name) for name in versions}
+    robustness = {name: exclude_best(results, name) for name in ("V5-C", "V5-D", "V5-D-fixed", "V5-E-combined")}
     holdout = next((r for r in results if r.get("window") == "HOLDOUT"), None)
     out = {
         "generated_at": sc.utc_iso(),
@@ -1017,11 +1064,16 @@ def main() -> int:
         ],
         "combined_parts_from_q2_q3_only": combined_parts,
         "pooled": pooled_table,
+        "excluding_best": robustness,
         "holdout_pooled_note": None if not holdout else {k: (holdout.get("summaries") or {}).get(k) for k in ("V5-C", "V5-D", "V5-D-fixed")},
         "results": results,
         "stress": stress_from_trades(results),
         "targets": {"wr": "50-60%", "pf": 1.4, "net_avg_r": 0.15, "mdd_r": 10, "oos_trades": 200},
     }
+    # Drop bulky per-trade dumps from the saved summaries after robustness stats.
+    for row in out["results"]:
+        for summary in (row.get("summaries") or {}).values():
+            summary.pop("_trades", None)
     with open("backtest_results.json", "w", encoding="utf-8") as fh:
         json.dump(out, fh, ensure_ascii=True, indent=2)
     print(json.dumps({"windows": [r["window"] for r in results], "pooled": pooled_table, "saved": "backtest_results.json"}, indent=2))

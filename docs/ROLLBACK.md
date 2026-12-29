@@ -14,6 +14,8 @@
 
 單一放寬參數若被改成 `live`，把該 toggle 的 `apply` 改回 `shadow` 或把 `enabled` 設為 `false`。
 
+V5-E 各模組也有獨立開關。預設是 `shadow` 或 `disabled`。若有人把它改成 `live`，把 `config.json` 裡對應的 `v5e.<name>.apply` 改回 `shadow`/`disabled`。正式策略仍由 `scanner_version` 決定，預設 `V5-D`。
+
 ## 2. Git revert
 
 若要整包回到升級前：
