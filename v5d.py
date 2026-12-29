@@ -52,6 +52,7 @@ def pullback_complete_v5d(m15: dict[str, Any], side: str, rsi_long_min: float, r
 
 
 def failed_retest_v5d(m15: dict[str, Any], side: str, lookback_bars: int) -> dict[str, Any] | None:
+    """Original V5-D Mode B detector. Formal control path must keep this behavior."""
     series = _series(m15)
     close = series.get("close")
     high = series.get("high")
@@ -60,7 +61,6 @@ def failed_retest_v5d(m15: dict[str, Any], side: str, lookback_bars: int) -> dic
         return None
     n = int(close.size)
     max_age = max(2, int(lookback_bars))
-    # Breakout candle is 2..max_age bars before the latest completed bar.
     oldest = max(12, n - max_age)
     newest = n - 2
     if side == "long":
@@ -91,6 +91,70 @@ def failed_retest_v5d(m15: dict[str, Any], side: str, lookback_bars: int) -> dic
             confirmed = float(close[-1]) < prior_low
             if retested and structure_ok and confirmed:
                 return {"level": prior_low, "extreme": retest_high, "breakout_index": i, "age_bars": n - 1 - i}
+    return None
+
+
+def failed_retest_fixed(m15: dict[str, Any], side: str, lookback_bars: int, min_age: int = 2) -> dict[str, Any] | None:
+    """Corrected Mode B detector. Shadow/backtest only unless a switch is explicitly live."""
+    series = _series(m15)
+    close = series.get("close")
+    high = series.get("high")
+    low = series.get("low")
+    if close is None or close.size < 20:
+        return None
+    n = int(close.size)
+    max_age = max(int(min_age), int(lookback_bars))
+    seen_events: set[tuple[str, float]] = set()
+    # Prefer the most recent valid breakout inside the requested age window.
+    for age in range(int(min_age), max_age + 1):
+        i = (n - 1) - age
+        if i < 12:
+            continue
+        # Independent retest bars sit strictly between breakout and the confirmation bar.
+        if i + 1 > n - 2:
+            continue
+        if side == "long":
+            prior_high = float(np.max(high[i - 12 : i]))
+            if float(close[i]) <= prior_high:
+                continue
+            retest_slice_low = low[i + 1 : n - 1]
+            if retest_slice_low.size == 0:
+                continue
+            retest_low = float(np.min(retest_slice_low))
+            structure_ok = retest_low >= prior_high * 0.992
+            retested = retest_low <= prior_high * 1.002
+            confirmed = float(close[-1]) > prior_high
+            event = ("long", round(prior_high, 8))
+            if retested and structure_ok and confirmed and event not in seen_events:
+                seen_events.add(event)
+                return {
+                    "level": prior_high,
+                    "extreme": retest_low,
+                    "breakout_index": i,
+                    "age_bars": age,
+                    "event_id": f"B-long-{i}-{prior_high:.8g}",
+                }
+        else:
+            prior_low = float(np.min(low[i - 12 : i]))
+            if float(close[i]) >= prior_low:
+                continue
+            retest_slice_high = high[i + 1 : n - 1]
+            if retest_slice_high.size == 0:
+                continue
+            retest_high = float(np.max(retest_slice_high))
+            structure_ok = retest_high <= prior_low * 1.008
+            retested = retest_high >= prior_low * 0.998
+            confirmed = float(close[-1]) < prior_low
+            event = ("short", round(prior_low, 8))
+            if retested and structure_ok and confirmed and event not in seen_events:
+                seen_events.add(event)
+                return {
+                    "level": prior_low,
+                    "extreme": retest_high,
+                    "breakout_index": i,
+                    "age_bars": age,
+                    "event_id": f"B-short-{i}-{prior_low:.8g}",
+                }
     return None
 
 
@@ -691,6 +755,14 @@ def evaluate_symbol_v5d(market: dict[str, Any], regime: str, cfg: dict[str, Any]
             "reject_reasons": sorted(set(reject)),
         }
     )
+    # Shadow-only corrected Mode B observation. Does not change formal ready/setup.
+    result["v5e_fixed_retest"] = {
+        side: {
+            "formal_2_3": failed_retest_fixed(m15, side, 3, min_age=2),
+            "observe_2_6": failed_retest_fixed(m15, side, 6, min_age=2),
+        }
+        for side in ("long", "short")
+    }
     return result
 
 

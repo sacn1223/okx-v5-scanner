@@ -132,6 +132,15 @@ def record_scan_candidates(results: list[dict[str, Any]], version: str, now: int
                 "tp1": setup.get("tp_near"),
                 "tp_main": setup.get("tp_main"),
                 "filled": False,
+                "fill_state": "unfilled",
+                "fill_ts": None,
+                "fill_px": None,
+                "first_exit": None,
+                "first_exit_ts": None,
+                "mfe_r": None,
+                "mae_r": None,
+                "last_path_ts": now,
+                "data_gap": False,
                 "horizons_done": [],
             }
         written += 1
@@ -143,50 +152,94 @@ def _first_hit(side: str, high: float, low: float, stop: float, tp1: float, tp_m
     hit_stop = (low <= stop) if side == "long" else (high >= stop)
     hit_tp1 = (high >= tp1) if side == "long" else (low <= tp1)
     hit_main = (high >= tp_main) if side == "long" else (low <= tp_main)
-    hits = [name for name, flag in (("stop", hit_stop), ("tp1", hit_tp1), ("tp_main", hit_main)) if flag]
-    if len(hits) > 1:
+    if hit_stop and (hit_tp1 or hit_main):
         return "ambiguous"
-    if hits:
-        return hits[0]
+    if hit_stop:
+        return "stop"
+    if hit_main:
+        return "tp_main"
+    if hit_tp1:
+        return "tp1"
     return None
 
 
-def update_followups(price_map: dict[str, dict[str, float]], now: int) -> int:
+def apply_candle_path(item: dict[str, Any], candles: list[dict[str, float]]) -> dict[str, Any]:
+    """Walk completed 1m candles in time order and freeze the first exit."""
+    side = str(item.get("side") or "long")
+    entry = float(item.get("entry") or 0.0)
+    stop = float(item.get("stop") or 0.0)
+    tp1 = float(item.get("tp1") or 0.0)
+    tp_main = float(item.get("tp_main") or 0.0)
+    risk = abs(entry - stop) if entry and stop else 0.0
+    mfe_r = item.get("mfe_r")
+    mae_r = item.get("mae_r")
+    for bar in candles:
+        high = float(bar["high"])
+        low = float(bar["low"])
+        ts = int(bar["ts"])
+        if risk > 0:
+            bar_mfe = ((high - entry) / risk) if side == "long" else ((entry - low) / risk)
+            bar_mae = ((entry - low) / risk) if side == "long" else ((high - entry) / risk)
+            mfe_r = bar_mfe if mfe_r is None else max(float(mfe_r), bar_mfe)
+            mae_r = bar_mae if mae_r is None else max(float(mae_r), bar_mae)
+        if item.get("fill_state") == "unfilled":
+            # Signal tracking treats the first completed path bar as a simulated fill marker only.
+            item["fill_state"] = "simulated"
+            item["filled"] = True
+            item["fill_ts"] = ts
+            item["fill_px"] = float(bar.get("open") or bar.get("close") or entry)
+        if item.get("first_exit"):
+            item["post_exit_high"] = high
+            item["post_exit_low"] = low
+            continue
+        hit = _first_hit(side, high, low, stop, tp1, tp_main) if stop and tp1 and tp_main else None
+        if hit:
+            item["first_exit"] = hit
+            item["first_exit_ts"] = ts
+    item["mfe_r"] = None if mfe_r is None else round(float(mfe_r), 4)
+    item["mae_r"] = None if mae_r is None else round(float(mae_r), 4)
+    return item
+
+
+def update_followups(
+    price_map: dict[str, dict[str, float]],
+    now: int,
+    candle_paths: dict[str, list[dict[str, float]]] | None = None,
+    gaps: dict[str, str] | None = None,
+) -> int:
     index = load_index()
     open_map = dict(index.get("open") or {})
     updated = 0
     remaining: dict[str, Any] = {}
+    candle_paths = candle_paths or {}
+    gaps = gaps or {}
     for oid, item in open_map.items():
         inst = str(item.get("instId") or "")
+        if inst in gaps:
+            item["data_gap"] = True
+            item["gap_reason"] = gaps[inst]
+        path = candle_paths.get(inst) or []
+        if path:
+            last_path_ts = int(item.get("last_path_ts") or item.get("ts") or 0)
+            fresh = [bar for bar in path if int(bar["ts"]) > last_path_ts]
+            apply_candle_path(item, fresh)
+            if fresh:
+                item["last_path_ts"] = int(fresh[-1]["ts"])
         px = price_map.get(inst) or {}
         last = float(px.get("last") or 0.0)
-        high = float(px.get("high") or last)
-        low = float(px.get("low") or last)
-        if last <= 0:
-            remaining[oid] = item
-            continue
         side = str(item.get("side") or "long")
         entry = float(item.get("entry") or 0.0)
         stop = float(item.get("stop") or 0.0)
-        tp1 = float(item.get("tp1") or 0.0)
-        tp_main = float(item.get("tp_main") or 0.0)
         age = now - int(item.get("ts") or now)
-        mfe = ((high - entry) / entry) if side == "long" else ((entry - low) / entry)
-        mae = ((entry - low) / entry) if side == "long" else ((high - entry) / entry)
-        risk = abs(entry - stop) if entry and stop else 0.0
-        mfe_r = ((high - entry) / risk) if side == "long" and risk > 0 else (((entry - low) / risk) if risk > 0 else None)
-        mae_r = ((entry - low) / risk) if side == "long" and risk > 0 else (((high - entry) / risk) if risk > 0 else None)
-        hit = _first_hit(side, high, low, stop, tp1, tp_main) if stop and tp1 and tp_main else None
         done = list(item.get("horizons_done") or [])
         wrote_horizon = False
         for name, horizon in HORIZONS_SEC.items():
             if name in done or age < horizon:
                 continue
-            outcome = hit or "open"
-            if outcome == "ambiguous":
+            outcome = item.get("first_exit") or "open"
+            counted_win = outcome in {"tp1", "tp_main"} and item.get("fill_state") != "unfilled"
+            if outcome == "ambiguous" or item.get("data_gap"):
                 counted_win = False
-            else:
-                counted_win = outcome in {"tp1", "tp_main"}
             _append_jsonl(
                 FOLLOWUP_PATH,
                 {
@@ -194,14 +247,18 @@ def update_followups(price_map: dict[str, dict[str, float]], now: int) -> int:
                     "horizon": name,
                     "ts": now,
                     "instId": inst,
-                    "last": last,
-                    "mfe_pct": None if mfe is None else round(mfe, 6),
-                    "mae_pct": None if mae is None else round(mae, 6),
-                    "mfe_r": None if mfe_r is None else round(float(mfe_r), 4),
-                    "mae_r": None if mae_r is None else round(float(mae_r), 4),
+                    "last": last or None,
+                    "mfe_r": item.get("mfe_r"),
+                    "mae_r": item.get("mae_r"),
                     "first_hit": outcome,
+                    "first_exit_ts": item.get("first_exit_ts"),
+                    "fill_state": item.get("fill_state") or "unfilled",
+                    "fill_ts": item.get("fill_ts"),
+                    "fill_px": item.get("fill_px"),
                     "counted_as_win": counted_win,
-                    "unfilled": not bool(item.get("filled")),
+                    "unfilled": (item.get("fill_state") or "unfilled") == "unfilled",
+                    "data_gap": bool(item.get("data_gap")),
+                    "post_exit_note": "first exit is permanent; later rebound cannot flip a stop into a win",
                 },
             )
             done.append(name)
@@ -214,3 +271,13 @@ def update_followups(price_map: dict[str, dict[str, float]], now: int) -> int:
     index["open"] = remaining
     save_index(index)
     return updated
+
+
+def open_track_symbols() -> list[str]:
+    index = load_index()
+    symbols = []
+    for item in (index.get("open") or {}).values():
+        inst = str(item.get("instId") or "")
+        if inst and inst not in symbols:
+            symbols.append(inst)
+    return symbols

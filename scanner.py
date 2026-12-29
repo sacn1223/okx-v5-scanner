@@ -597,6 +597,37 @@ def fetch_candles(inst_id: str, bar: str, limit: int) -> dict[str, np.ndarray]:
     return parse_candles(rows)
 
 
+def fetch_completed_1m_path(inst_id: str, since_ts: int, now_ts: int) -> tuple[list[dict[str, float]], str | None]:
+    """Backfill completed 1m candles after the previous scan. Missing data is a gap, not interpolated."""
+    try:
+        raw = fetch_candles(inst_id, "1m", 300)
+    except Exception as exc:
+        return [], f"fetch_failed:{type(exc).__name__}"
+    if raw["ts"].size == 0:
+        return [], "missing_1m"
+    path: list[dict[str, float]] = []
+    for i in range(int(raw["ts"].size)):
+        ts_sec = int(raw["ts"][i] // 1000)
+        confirm = float(raw["confirm"][i]) if raw["confirm"].size > i else 1.0
+        if confirm < 1.0:
+            continue
+        if ts_sec <= since_ts or ts_sec > now_ts:
+            continue
+        path.append(
+            {
+                "ts": ts_sec,
+                "open": float(raw["o"][i]),
+                "high": float(raw["h"][i]),
+                "low": float(raw["l"][i]),
+                "close": float(raw["c"][i]),
+            }
+        )
+    path.sort(key=lambda row: row["ts"])
+    if not path and now_ts - since_ts > 180:
+        return [], "gap_no_completed_1m"
+    return path, None
+
+
 def latest_ratio(path: str, inst_id: str) -> float | None:
     try:
         rows = okx_public(path, {"instId": inst_id, "period": "1H", "limit": "3"})
@@ -1855,6 +1886,18 @@ def main() -> int:
         if dry_run:
             scan = scan_top50(evaluator)
             public = strip_internal(scan)
+            try:
+                import v5e
+
+                regime_label = v5e.classify_regime(
+                    {"ok": True, "trend": "bull" if public["regime"] in {"bullish", "bullish_4h_pullback"} else ("bear" if public["regime"] in {"bearish", "bearish_4h_bounce"} else "mixed")},
+                    {"ok": True, "trend": "mixed", "adx": 20, "atr": 1, "close": 1, "bb_expansion": False},
+                )
+                public["results"] = [v5e.annotate_shadow(row, cfg, regime_label) for row in public["results"]]
+                shadow_n = v5e.record_shadow_scan(public["results"], regime_label, unix_ts())
+                log(f"V5-E shadow recorded rows={shadow_n} formal_ready={len(public['ready'])}")
+            except Exception as exc:
+                log(f"V5-E shadow annotation skipped: {type(exc).__name__}")
             summary = public_scan_summary(scan, version, started)
             record_scan_candidates(public["results"], version, unix_ts(), extra={"dry_run": True})
             with open(LAST_SCAN_PATH, "w", encoding="utf-8") as fh:
@@ -1926,6 +1969,8 @@ def main() -> int:
                 "slots_used": slots_used,
                 "gap_anomaly": bool(run_meta.get("gap_anomaly")),
             }
+            from tracking import open_track_symbols
+
             price_map = {
                 str(row.get("instId")): {
                     "last": float(row.get("last") or 0.0),
@@ -1934,7 +1979,33 @@ def main() -> int:
                 }
                 for row in public["results"]
             }
-            update_followups(price_map, now)
+            from tracking import load_index
+
+            candle_paths: dict[str, list[dict[str, float]]] = {}
+            gaps: dict[str, str] = {}
+            open_items = (load_index().get("open") or {}).values()
+            oldest = min((int(item.get("last_path_ts") or item.get("ts") or now) for item in open_items), default=now - 15 * 60)
+            track_symbols = set(price_map) | set(open_track_symbols())
+            for inst_id in track_symbols:
+                path, gap = fetch_completed_1m_path(inst_id, oldest, now)
+                if gap:
+                    gaps[inst_id] = gap
+                elif path and int(path[0]["ts"]) - oldest > 180:
+                    gaps[inst_id] = "gap_incomplete_1m_backfill"
+                candle_paths[inst_id] = path
+            update_followups(price_map, now, candle_paths=candle_paths, gaps=gaps)
+            try:
+                import v5e
+
+                btc_regime = v5e.classify_regime(
+                    {"ok": True, "trend": "bull" if public["regime"] in {"bullish", "bullish_4h_pullback"} else ("bear" if public["regime"] in {"bearish", "bearish_4h_bounce"} else "mixed")},
+                    {"ok": True, "trend": "mixed", "adx": 20, "atr": 1, "close": 1, "bb_expansion": False},
+                )
+                public["results"] = [v5e.annotate_shadow(row, cfg, btc_regime) for row in public["results"]]
+                shadow_n = v5e.record_shadow_scan(public["results"], btc_regime, now)
+                log(f"V5-E shadow recorded rows={shadow_n} formal_ready={len(public['ready'])}")
+            except Exception as exc:
+                log(f"V5-E shadow annotation skipped: {type(exc).__name__}")
             for row in public["results"]:
                 row["notified"] = False
             for row in public["ready"]:

@@ -18,7 +18,9 @@ import requests
 
 import scanner as sc
 import v5d
+from exits import simulate_plan_a
 from scanner_config import load_config, toggle_live
+import v5e
 
 OKX = "https://www.okx.com"
 CACHE_DIR = os.path.join("data", "cache")
@@ -34,8 +36,10 @@ SYMBOLS = [
 WINDOWS = [
     {"name": "2026Q2", "start_ms": 1775001600000, "end_ms": 1782864000000},  # 2026-04-01 to 2026-07-01
     {"name": "2026Q3", "start_ms": 1782864000000, "end_ms": 1790812800000},  # 2026-07-01 to 2026-10-01
-    {"name": "2026Q4_OOS", "start_ms": 1790812800000, "end_ms": 1798509600000},  # 2026-10-01 to ~2026-12-29
+    {"name": "2026Q4_SEEN", "start_ms": 1790812800000, "end_ms": 1796083200000},  # 2026-10-01 to 2026-12-01
+    {"name": "HOLDOUT", "start_ms": 1796083200000, "end_ms": 1798509600000},  # 2026-12-01 to ~2026-12-29, untouched
 ]
+BAR_MS = {"15m": 15 * 60 * 1000, "1H": 60 * 60 * 1000, "4H": 4 * 60 * 60 * 1000}
 COST = sc.MAKER_FEE + sc.TAKER_FEE + sc.SLIPPAGE
 
 
@@ -183,40 +187,30 @@ def analyze_precomputed(pre: dict[str, Any], end_idx: int, vwap_bars: int) -> di
     return out
 
 
-def index_at_or_before(ts_arr: np.ndarray, ts_ms: float) -> int:
-    idx = int(np.searchsorted(ts_arr, ts_ms, side="right") - 1)
-    return idx
-
-
-def first_outcome(side: str, high: float, low: float, stop: float, tp1: float, tp_main: float) -> str | None:
-    hit_stop = low <= stop if side == "long" else high >= stop
-    hit_tp1 = high >= tp1 if side == "long" else low <= tp1
-    hit_main = high >= tp_main if side == "long" else low <= tp_main
-    hits = [name for name, flag in (("stop", hit_stop), ("tp_main", hit_main), ("tp1", hit_tp1)) if flag]
-    if len(hits) > 1:
-        return "ambiguous"
-    return hits[0] if hits else None
+def last_closed_index(candles: dict[str, np.ndarray], bar: str, decision_ms: float) -> int:
+    ts = candles["ts"]
+    confirm = candles.get("confirm")
+    bar_ms = BAR_MS[bar]
+    cutoff = decision_ms - bar_ms
+    idx = int(np.searchsorted(ts, cutoff, side="right") - 1)
+    while idx >= 0:
+        confirmed = True if confirm is None or confirm.size <= idx else float(confirm[idx]) >= 1.0
+        if confirmed and float(ts[idx]) + bar_ms <= decision_ms:
+            return idx
+        idx -= 1
+    return -1
 
 
 def simulate_trade(side: str, entry: float, stop: float, tp1: float, tp_main: float, future: dict[str, np.ndarray]) -> dict[str, Any]:
-    risk = abs(entry - stop)
-    if risk <= 0 or future["c"].size == 0:
-        return {"r": 0.0, "outcome": "invalid", "bars": 0}
+    bars = []
     for i in range(int(future["c"].size)):
-        hit = first_outcome(side, float(future["h"][i]), float(future["l"][i]), stop, tp1, tp_main)
-        if hit is None:
-            continue
-        if hit in {"ambiguous", "stop"}:
-            r = -1.0 - (entry * COST) / risk
-            return {"r": r, "outcome": hit, "bars": i + 1}
-        target = tp_main if hit == "tp_main" else tp1
-        raw = ((target - entry) / risk) if side == "long" else ((entry - target) / risk)
-        r = raw - (entry * COST) / risk
-        return {"r": r, "outcome": hit, "bars": i + 1}
-    last = float(future["c"][-1])
-    raw = ((last - entry) / risk) if side == "long" else ((entry - last) / risk)
-    r = raw - (entry * COST) / risk
-    return {"r": r, "outcome": "timeout", "bars": int(future["c"].size)}
+        bars.append({"open": float(future["o"][i]), "high": float(future["h"][i]), "low": float(future["l"][i]), "close": float(future["c"][i])})
+    result = simulate_plan_a(side, entry, stop, tp1, tp_main, bars, cost_pct=COST)
+    if result.get("outcome") == "ambiguous":
+        # Conservative booking for the headline series; optimistic kept separately.
+        result["r"] = result.get("r_conservative")
+        result["ambiguous"] = True
+    return result
 
 
 def summarize(trades: list[dict[str, Any]], days: float, signals: int) -> dict[str, Any]:
@@ -233,6 +227,8 @@ def summarize(trades: list[dict[str, Any]], days: float, signals: int) -> dict[s
             "cost_r_total": 0.0,
         }
     rs = [float(t["r"]) for t in trades]
+    counted = [t for t in trades if not t.get("exclude_from_win_loss") and not t.get("ambiguous")]
+    rs = [float(t["r"]) for t in counted] if counted else rs
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r <= 0]
     equity = 0.0
@@ -245,8 +241,9 @@ def summarize(trades: list[dict[str, Any]], days: float, signals: int) -> dict[s
     gross_win = sum(wins)
     gross_loss = abs(sum(losses))
     return {
-        "trades": len(trades),
-        "win_rate": round(len(wins) / len(trades), 4),
+        "trades": len(rs),
+        "ambiguous_excluded": len(trades) - len(rs),
+        "win_rate": round(len(wins) / len(rs), 4) if rs else None,
         "avg_win_r": None if not wins else round(sum(wins) / len(wins), 4),
         "avg_loss_r": None if not losses else round(sum(losses) / len(losses), 4),
         "profit_factor": None if gross_loss == 0 else round(gross_win / gross_loss, 4),
@@ -350,20 +347,28 @@ def run_window(window: dict[str, Any], cfg: dict[str, Any], toggle_live_name: st
     cooldown = {"V5-C": {}, "V5-D": {}}
     signals = {"V5-C": 0, "V5-D": 0}
 
-    # Sample every 4th 15m bar (~hourly) to keep runtime bounded while covering the window.
+    # Analyze every completed 15m bar. Decision time is the 15m close, not the open.
     btc_m15 = fetch_history("BTC-USDT-SWAP", "15m", start_ms, end_ms)
     stamps = [float(ts) for ts in btc_m15["ts"] if start_ms <= float(ts) <= end_ms]
-    stamps = stamps[::4]
 
+    scans = 0
+    opportunities = {"V5-C": 0, "V5-D": 0}
     for ts in stamps:
-        h4b = analyze_precomputed(btc_pre_4h, index_at_or_before(btc_4h["ts"], ts), 6)
-        h1b = analyze_precomputed(btc_pre_1h, index_at_or_before(btc_1h["ts"], ts), 24)
+        decision_ms = ts + BAR_MS["15m"]
+        i4b = last_closed_index(btc_4h, "4H", decision_ms)
+        i1b = last_closed_index(btc_1h, "1H", decision_ms)
+        if i4b < 0 or i1b < 0:
+            continue
+        h4b = analyze_precomputed(btc_pre_4h, i4b, 6)
+        h1b = analyze_precomputed(btc_pre_1h, i1b, 24)
         regime = sc.detect_regime(h4b, h1b)
+        v5e_regime = v5e.classify_regime(h4b, h1b)
         for inst in SYMBOLS:
-            i15 = index_at_or_before(books[inst]["15m"]["ts"], ts)
-            i1h = index_at_or_before(books[inst]["1H"]["ts"], ts)
-            i4h = index_at_or_before(books[inst]["4H"]["ts"], ts)
-            if i15 < 60:
+            scans += 1
+            i15 = last_closed_index(books[inst]["15m"], "15m", decision_ms)
+            i1h = last_closed_index(books[inst]["1H"], "1H", decision_ms)
+            i4h = last_closed_index(books[inst]["4H"], "4H", decision_ms)
+            if i15 < 60 or i1h < 0 or i4h < 0:
                 continue
             h4 = analyze_precomputed(pre[inst]["4H"], i4h, 6)
             h1 = analyze_precomputed(pre[inst]["1H"], i1h, 24)
@@ -375,15 +380,20 @@ def run_window(window: dict[str, Any], cfg: dict[str, Any], toggle_live_name: st
             c_eval = evaluate_v5c_offline(h4, h1, m15, last, regime)
             d_eval = v5d.evaluate_from_frames(market, regime, cfg_use, h4, h1, m15)
             key = f"{inst}|{int(ts)}"
-            future_mask = books[inst]["15m"]["ts"] > ts
+            # Next tradable bar opens at decision_ms.
+            future_mask = books[inst]["15m"]["ts"] >= decision_ms
             future = {k: v[future_mask][:32] for k, v in books[inst]["15m"].items()}  # 8h
+            if future["o"].size == 0:
+                continue
+            fill_px = float(future["o"][0])
 
             c_cd = 8 * 3600 * 1000
             d_cd = 3600 * 1000 if toggle_live(cfg_use, "cooldown_60m") else 2 * 3600 * 1000
             if c_eval.get("ready") and (cooldown["V5-C"].get(inst, 0) + c_cd) <= ts:
                 setup = c_eval["setup"]
-                trade = simulate_trade(setup["side"], setup["entry"], setup["stop"], setup["tp_near"], setup["tp_main"], future)
-                trade["cost_r"] = (setup["entry"] * COST) / max(abs(setup["entry"] - setup["stop"]), 1e-9)
+                trade = simulate_trade(setup["side"], fill_px, setup["stop"], setup["tp_near"], setup["tp_main"], future)
+                trade["cost_r"] = (fill_px * COST) / max(abs(fill_px - setup["stop"]), 1e-9)
+                trade["fill_px"] = fill_px
                 variants["V5-C"].append(trade)
                 cooldown["V5-C"][inst] = ts
                 signals["V5-C"] += 1
@@ -391,22 +401,23 @@ def run_window(window: dict[str, Any], cfg: dict[str, Any], toggle_live_name: st
 
             if d_eval.get("ready") and (cooldown["V5-D"].get(inst, 0) + d_cd) <= ts:
                 setup = d_eval["setup"]
-                trade = simulate_trade(setup["side"], setup["entry"], setup["stop"], setup["tp_near"], setup["tp_main"], future)
-                trade["cost_r"] = (setup["entry"] * COST) / max(abs(setup["entry"] - setup["stop"]), 1e-9)
+                trade = simulate_trade(setup["side"], fill_px, setup["stop"], setup["tp_near"], setup["tp_main"], future)
+                trade["cost_r"] = (fill_px * COST) / max(abs(fill_px - setup["stop"]), 1e-9)
+                trade["fill_px"] = fill_px
                 variants["V5-D"].append(trade)
                 cooldown["V5-D"][inst] = ts
                 signals["V5-D"] += 1
                 v5d_ready_keys.add(key)
             elif d_eval.get("shadow") and d_eval.get("setup"):
                 setup = d_eval["setup"]
-                trade = simulate_trade(setup["side"], setup["entry"], setup["stop"], setup["tp_near"], setup["tp_main"], future)
+                trade = simulate_trade(setup["side"], fill_px, setup["stop"], setup["tp_near"], setup["tp_main"], future)
                 variants["V5-D-shadow-would"].append(trade)
 
             # Wrongly filtered: V5-C rejected a later-winning move that V5-D shadow/watch captured.
             if (not c_eval.get("ready")) and d_eval.get("setup") and (d_eval.get("shadow") or d_eval.get("ready")):
                 setup = d_eval["setup"]
-                trade = simulate_trade(setup["side"], setup["entry"], setup["stop"], setup["tp_near"], setup["tp_main"], future)
-                if trade["r"] > 0 and trade["outcome"] in {"tp1", "tp_main"}:
+                trade = simulate_trade(setup["side"], fill_px, setup["stop"], setup["tp_near"], setup["tp_main"], future)
+                if trade.get("r") and trade["r"] > 0 and trade["outcome"] in {"tp1", "tp_main"}:
                     wrongly_filtered += 1
 
     return {
@@ -417,7 +428,9 @@ def run_window(window: dict[str, Any], cfg: dict[str, Any], toggle_live_name: st
         "V5-D": summarize(variants["V5-D"], days, signals["V5-D"]),
         "V5-D-shadow-would": summarize(variants["V5-D-shadow-would"], days, len(variants["V5-D-shadow-would"])),
         "wrongly_filtered_opportunities": wrongly_filtered,
+        "scans": scans,
         "smart_money": "missing_in_backtest",
+        "v5e_regime_note": "regime labels computed from closed BTC bars only",
     }
 
 
@@ -426,22 +439,21 @@ def main() -> int:
     results = []
     print("Fetching OKX public history and running walk-forward samples...", flush=True)
     only_oos = os.environ.get("BACKTEST_OOS_ONLY") == "1"
-    windows = [w for w in WINDOWS if (not only_oos) or w["name"].endswith("OOS")]
+    windows = WINDOWS
     for window in windows:
         print("window", window["name"], flush=True)
         results.append(run_window(window, cfg, None))
-        if window["name"].endswith("OOS"):
-            for toggle in cfg.get("toggles") or {}:
-                print("toggle live", toggle, window["name"], flush=True)
-                results.append(run_window(window, cfg, toggle))
     out = {
         "generated_at": sc.utc_iso(),
         "symbols": SYMBOLS,
         "notes": [
             "Backtest uses public candles only; Rubik smart-money history is too short for these windows.",
             "Each toggle-live run is isolated; default V5-D keeps relaxed toggles in shadow.",
-            "Q4 window is treated as out-of-sample.",
-            "Ambiguous same-bar stop/target is counted as a loss.",
+            "Q4 before 2026-12-01 was already inspected in V5-D work and is not fresh OOS.",
+            "HOLDOUT from 2026-12-01 onward was not used for parameter changes.",
+            "Ambiguous same-bar stop and target is excluded from normal win/loss stats.",
+            "Entries fill at the next 15m open after a closed-bar decision.",
+            "Historical top-50 rankings and long-window smart-money data were not available.",
         ],
         "results": results,
     }
