@@ -8,4 +8,5 @@ backtest_results.json
 docs/backtest_results.json
 optimize_results.json
 zoo_results.json
+paper/
 .pytest_cache/
