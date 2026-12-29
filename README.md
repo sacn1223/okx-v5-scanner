@@ -32,7 +32,7 @@
 
 ```bash
 python3 -m pip install -r requirements.txt
-python3 -m py_compile scanner.py v5d.py tracking.py freshness.py scanner_config.py
+python3 -m py_compile scanner.py v5d.py v5e.py tracking.py freshness.py scanner_config.py backtest.py closed_bars.py exits.py
 python3 -m unittest discover -s tests -v
 python3 scanner.py --dry-run
 python3 scanner.py --dry-run --version V5-C

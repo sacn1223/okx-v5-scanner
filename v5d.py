@@ -598,9 +598,9 @@ def evaluate_symbol_v5d(market: dict[str, Any], regime: str, cfg: dict[str, Any]
     h4_raw = sc.fetch_candles(inst_id, "4H", 120)
     h1_raw = sc.fetch_candles(inst_id, "1H", 168)
     m15_raw = sc.fetch_candles(inst_id, "15m", 192)
-    h4 = sc.analyze_tf(h4_raw, 6)
-    h1 = sc.analyze_tf(h1_raw, 24)
-    m15 = sc.analyze_tf(m15_raw, 96)
+    h4 = sc.analyze_tf(h4_raw, 6, bar_ms=4 * 60 * 60 * 1000)
+    h1 = sc.analyze_tf(h1_raw, 24, bar_ms=60 * 60 * 1000)
+    m15 = sc.analyze_tf(m15_raw, 96, bar_ms=15 * 60 * 1000)
     sm = sc.fetch_smart_money_v5d(inst_id, h1_raw)
     freshness = sc.assess_symbol_freshness(m15_raw, h1_raw, market)
     result: dict[str, Any] = {
