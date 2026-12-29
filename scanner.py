@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""OKX Strategy V5-C Top-50 multi-indicator scanner and read-only position watchdog.
+"""OKX Strategy V5 Top-50 multi-indicator scanner and read-only position watchdog.
 
-Zero AI usage. Deterministic indicators only. OKX access is strictly signed GET.
+Default strategy is V5-D. Set config.json scanner_version to V5-C for the control group.
+Zero AI usage in Stage 1. Deterministic indicators only. OKX access is strictly signed GET.
 The only HTTP POST is the signed webhook delivery to WEBHOOK_URL.
 """
 
@@ -218,6 +219,7 @@ def load_state() -> dict[str, Any]:
         "r_milestones": {},
         "open_positions": {},
         "pending_orders": {},
+        "signal_fingerprints": {},
         "initialized": False,
     }
     try:
@@ -564,6 +566,10 @@ def analyze_tf(candles_raw: dict[str, np.ndarray], vwap_bars: int) -> dict[str, 
         "ema50": ema50,
         "rsi": rsi14,
         "atr": atr14,
+        "ts": candles["ts"],
+        "vol": vol,
+        "macd_hist": macd_pack["hist"],
+        "bb_width": bb["width"],
     }
     return out
 
@@ -644,6 +650,155 @@ def funding_rate(inst_id: str) -> float | None:
         return fnum(rows[0].get("fundingRate"), default=float("nan"))
     except Exception:
         return None
+
+
+def _ratio_history(path: str, inst_id: str, limit: int = 6) -> list[tuple[int, float]]:
+    rows = okx_public(path, {"instId": inst_id, "period": "1H", "limit": str(limit)})
+    out: list[tuple[int, float]] = []
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        out.append((int(fnum(row[0])), fnum(row[1], default=float("nan"))))
+    return out
+
+
+def fetch_smart_money_v5d(inst_id: str, h1_raw: dict[str, np.ndarray] | None = None) -> dict[str, Any]:
+    missing: list[str] = []
+    acct_hist: list[tuple[int, float]] = []
+    pos_hist: list[tuple[int, float]] = []
+    try:
+        acct_hist = _ratio_history("/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader", inst_id, 6)
+    except Exception:
+        missing.append("top_acct_ls")
+    try:
+        pos_hist = _ratio_history("/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader", inst_id, 6)
+    except Exception:
+        missing.append("top_pos_ls")
+    top_acct = acct_hist[0][1] if acct_hist else None
+    top_pos = pos_hist[0][1] if pos_hist else None
+    if top_acct is None:
+        missing.append("top_acct_ls")
+    if top_pos is None:
+        missing.append("top_pos_ls")
+
+    def _chg(hist: list[tuple[int, float]], bars: int) -> float | None:
+        if len(hist) <= bars:
+            return None
+        latest = hist[0][1]
+        prev = hist[bars][1]
+        if latest != latest or prev != prev:
+            return None
+        return latest - prev
+
+    taker = taker_delta(inst_id)
+    if taker.get("delta") is None:
+        missing.append("taker_delta")
+    taker_persist = None
+    try:
+        rows = okx_public(
+            "/api/v5/rubik/stat/taker-volume-contract",
+            {"instId": inst_id, "period": "1H", "limit": "6"},
+        )
+        deltas: list[float] = []
+        for row in rows[:4]:
+            sell = fnum(row[1])
+            buy = fnum(row[2])
+            total = buy + sell
+            deltas.append(0.0 if total <= 0 else (buy - sell) / total)
+        if len(deltas) >= 3:
+            taker_persist = bool(deltas[0] > 0 and deltas[1] > 0 and deltas[0] >= deltas[1]) or bool(
+                deltas[0] < 0 and deltas[1] < 0 and deltas[0] <= deltas[1]
+            )
+    except Exception:
+        missing.append("taker_history")
+
+    oi_change_contracts = None
+    oi_change_usd = None
+    try:
+        rows = okx_public(
+            "/api/v5/rubik/stat/contracts/open-interest-history",
+            {"instId": inst_id, "period": "1H", "limit": "6"},
+        )
+        if len(rows) >= 2:
+            latest_c = fnum(rows[0][1])
+            prev_c = fnum(rows[min(4, len(rows) - 1)][1])
+            latest_usd = fnum(rows[0][3] if len(rows[0]) > 3 else rows[0][1])
+            prev_usd = fnum(rows[min(4, len(rows) - 1)][3] if len(rows[0]) > 3 else rows[min(4, len(rows) - 1)][1])
+            if prev_c > 0:
+                oi_change_contracts = (latest_c - prev_c) / prev_c
+            if prev_usd > 0:
+                oi_change_usd = (latest_usd - prev_usd) / prev_usd
+        else:
+            missing.append("oi")
+    except Exception:
+        missing.append("oi")
+
+    funding = None
+    funding_8h = None
+    funding_interval_h = None
+    try:
+        rows = okx_public("/api/v5/public/funding-rate", {"instId": inst_id})
+        if rows:
+            row = rows[0]
+            funding = fnum(row.get("fundingRate"), default=float("nan"))
+            prev_ts = fnum(row.get("prevFundingTime"))
+            fund_ts = fnum(row.get("fundingTime"))
+            next_ts = fnum(row.get("nextFundingTime"))
+            interval_ms = 0.0
+            if prev_ts > 0 and fund_ts > prev_ts:
+                interval_ms = fund_ts - prev_ts
+            elif fund_ts > 0 and next_ts > fund_ts:
+                interval_ms = next_ts - fund_ts
+            funding_interval_h = (interval_ms / 3600000.0) if interval_ms > 0 else 8.0
+            if funding == funding and funding_interval_h > 0:
+                funding_8h = funding * (8.0 / funding_interval_h)
+        else:
+            missing.append("funding")
+    except Exception:
+        missing.append("funding")
+
+    price_change_1h = None
+    if h1_raw and h1_raw.get("c") is not None and h1_raw["c"].size >= 2:
+        prev_close = float(h1_raw["c"][-2])
+        last_close = float(h1_raw["c"][-1])
+        if prev_close > 0:
+            price_change_1h = (last_close - prev_close) / prev_close
+
+    # Unique missing labels, keep order.
+    seen: set[str] = set()
+    missing_unique = []
+    for item in missing:
+        if item not in seen:
+            seen.add(item)
+            missing_unique.append(item)
+
+    return {
+        "top_acct_ls": top_acct,
+        "top_pos_ls": top_pos,
+        "top_acct_chg_1h": _chg(acct_hist, 1),
+        "top_acct_chg_4h": _chg(acct_hist, 4),
+        "top_pos_chg_1h": _chg(pos_hist, 1),
+        "top_pos_chg_4h": _chg(pos_hist, 4),
+        "taker_buy": taker.get("buy"),
+        "taker_sell": taker.get("sell"),
+        "taker_delta": taker.get("delta"),
+        "taker_persistent": taker_persist,
+        "oi_change": oi_change_usd if oi_change_usd is not None else oi_change_contracts,
+        "oi_change_contracts": oi_change_contracts,
+        "oi_change_usd": oi_change_usd,
+        "price_change_1h": price_change_1h,
+        "funding": funding,
+        "funding_8h": funding_8h,
+        "funding_interval_h": funding_interval_h,
+        "missing": missing_unique,
+    }
+
+
+def assess_symbol_freshness(m15_raw: dict[str, np.ndarray], h1_raw: dict[str, np.ndarray], market: dict[str, Any]) -> dict[str, Any]:
+    from freshness import assess_market_freshness
+
+    ticker_age = market.get("ticker_age_sec")
+    return assess_market_freshness(m15_raw, h1_raw, ticker_age_sec=ticker_age)
 
 
 def discover_top50() -> list[dict[str, Any]]:
@@ -1137,7 +1292,7 @@ def evaluate_symbol(market: dict[str, Any], regime: str) -> dict[str, Any]:
     return result
 
 
-def scan_top50() -> dict[str, Any]:
+def scan_top50(evaluator: Any | None = None) -> dict[str, Any]:
     started = time.time()
     universe = discover_top50()
     log(f"Top-50 universe size={len(universe)}")
@@ -1155,8 +1310,9 @@ def scan_top50() -> dict[str, Any]:
 
     results: list[dict[str, Any]] = []
     errors: list[str] = []
+    eval_fn = evaluator or evaluate_symbol
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {pool.submit(evaluate_symbol, row, regime): row["instId"] for row in universe}
+        futures = {pool.submit(eval_fn, row, regime): row["instId"] for row in universe}
         for fut in as_completed(futures):
             inst_id = futures[fut]
             try:
@@ -1392,7 +1548,7 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
             "upl": fnum(pos.get("upl")),
         }
         base_payload = {
-            "strategy": "V5-C",
+            "strategy": snapshot.get("strategy") or "V5-C",
             "event": "POSITION_ALERT",
             "ts": now,
             "instId": pos.get("instId"),
@@ -1402,7 +1558,6 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
             "mark": mark,
             "sl": stop,
             "r_multiple": None if r_mult is None else round(r_mult, 4),
-            "equity": snapshot["equity"],
         }
         if stop is None:
             emit_alert(
@@ -1442,7 +1597,7 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
                     state,
                     f"{old_key}:CLOSED",
                     {
-                        "strategy": "V5-C",
+                        "strategy": snapshot.get("strategy") or "V5-C",
                         "event": "POSITION_ALERT",
                         "condition": "POSITION_CLOSED",
                         "ts": now,
@@ -1451,7 +1606,6 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
                         "posSide": old.get("posSide"),
                         "entry": old.get("avgPx"),
                         "last_sl": old.get("sl"),
-                        "equity": snapshot["equity"],
                     },
                     dry_run,
                     now,
@@ -1476,7 +1630,7 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
                 state,
                 f"PENDING:{ord_id}:STALE",
                 {
-                    "strategy": "V5-C",
+                    "strategy": snapshot.get("strategy") or "V5-C",
                     "event": "POSITION_ALERT",
                     "condition": "PENDING_ENTRY_OLDER_THAN_12H",
                     "ts": now,
@@ -1485,7 +1639,6 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
                     "side": order.get("side"),
                     "px": fnum(order.get("px")),
                     "age_hours": round((now_ms - ctime) / 3600000.0, 2),
-                    "equity": snapshot["equity"],
                 },
                 dry_run,
                 now,
@@ -1497,13 +1650,12 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
             state,
             "BTC_SHOCK",
             {
-                "strategy": "V5-C",
+                "strategy": snapshot.get("strategy") or "V5-C",
                 "event": "BTC_SHOCK_ALERT",
                 "condition": "BTC_1H_MOVE_GE_1_5",
                 "ts": now,
                 "btc_1h_move_pct": round(btc_move, 4),
                 "open_positions": len(positions),
-                "equity": snapshot["equity"],
             },
             dry_run,
             now,
@@ -1547,137 +1699,290 @@ def strip_internal(scan: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def load_runtime_config() -> dict[str, Any]:
+    from scanner_config import load_config
+
+    return load_config()
+
+
+def make_evaluator(cfg: dict[str, Any]) -> Any:
+    if str(cfg.get("scanner_version") or "V5-D") == "V5-D":
+        import v5d
+
+        def _eval(market: dict[str, Any], regime: str) -> dict[str, Any]:
+            return v5d.evaluate_symbol_v5d(market, regime, cfg)
+
+        return _eval
+    return evaluate_symbol
+
+
+def signal_fingerprint(row: dict[str, Any]) -> str:
+    setup = row.get("setup") or {}
+    level = setup.get("confirm_level") or setup.get("tp_near") or setup.get("entry") or 0.0
+    try:
+        level_key = f"{float(level):.6g}"
+    except (TypeError, ValueError):
+        level_key = "na"
+    return "|".join(
+        [
+            str(row.get("instId") or ""),
+            str(setup.get("side") or ""),
+            str(setup.get("mode") or ""),
+            level_key,
+        ]
+    )
+
+
+def public_scan_summary(scan: dict[str, Any], version: str, started: float) -> dict[str, Any]:
+    public = strip_internal(scan)
+    watch = [row for row in public["results"] if row.get("watchlist") or row.get("shadow")]
+    return {
+        "mode": "dry-run",
+        "strategy": version,
+        "elapsed_sec": round(time.time() - started, 3),
+        "scan_elapsed_sec": public["elapsed_sec"],
+        "regime": public["regime"],
+        "btc_1h_move_pct": public["btc_1h_move_pct"],
+        "universe_size": len(public["universe"]),
+        "ready_count": len(public["ready"]),
+        "watch_count": len(watch),
+        "error_count": len(public["errors"]),
+        "ready": [
+            {
+                "instId": row["instId"],
+                "status": row.get("status"),
+                "setup": row.get("setup"),
+            }
+            for row in public["ready"]
+        ],
+        "top_scores": [
+            {
+                "instId": row.get("instId"),
+                "status": row.get("status"),
+                "score": (row.get("setup") or {}).get("composite_score"),
+                "side": (row.get("setup") or {}).get("side"),
+                "mode": (row.get("setup") or {}).get("mode"),
+            }
+            for row in public["results"][:10]
+        ],
+    }
+
+
+def maybe_emit_signal(
+    state: dict[str, Any],
+    row: dict[str, Any],
+    public: dict[str, Any],
+    version: str,
+    now: int,
+    slots_used: int,
+    slots_full: bool,
+    cooldown_sec: int,
+    shadow_cooldown_sec: int | None,
+) -> tuple[bool, str]:
+    inst_id = row["instId"]
+    setup = row.get("setup") or {}
+    fingerprint = signal_fingerprint(row)
+    last_fp = str((state.get("signal_fingerprints") or {}).get(inst_id) or "")
+    if cooldown_active(state.get("signal_cooldowns") or {}, inst_id, now, ttl=cooldown_sec):
+        if shadow_cooldown_sec and not cooldown_active(state.get("signal_cooldowns") or {}, inst_id, now, ttl=shadow_cooldown_sec):
+            return False, "shadow_cooldown_60m_would_allow"
+        return False, "cooldown"
+    if last_fp and last_fp == fingerprint:
+        return False, "same_opportunity"
+    if slots_full:
+        return False, "slots_full"
+    payload = {
+        "strategy": version,
+        "event": "NEW_SIGNAL",
+        "ts": now,
+        "instId": inst_id,
+        "regime": public["regime"],
+        "setup": setup,
+        "indicators": row.get("indicators"),
+        "smart_money": row.get("smart_money"),
+        "spread_bps": row.get("spread_bps"),
+        "volume_usd": row.get("volume_usd"),
+        "slots_used": slots_used,
+        "stage": "STAGE1_PASS_AWAIT_STAGE2",
+    }
+    if send_webhook(payload, dry_run=False):
+        state.setdefault("signal_cooldowns", {})[inst_id] = now
+        state.setdefault("signal_fingerprints", {})[inst_id] = fingerprint
+        row["notified"] = True
+        return True, "notified"
+    return False, "webhook_failed"
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="OKX V5-C read-only scanner and position watchdog")
+    parser = argparse.ArgumentParser(description="OKX V5 read-only scanner and position watchdog")
     parser.add_argument("--dry-run", action="store_true", help="Public Top-50 scan only; no private OKX calls and no webhooks")
+    parser.add_argument("--version", choices=["V5-C", "V5-D"], help="Override scanner_version from config.json")
     args = parser.parse_args()
     dry_run = bool(args.dry_run)
+    if args.version:
+        os.environ["SCANNER_VERSION"] = args.version
+    cfg = load_runtime_config()
+    version = str(cfg.get("scanner_version") or "V5-D")
     started = time.time()
-    log("Starting OKX V5-C scanner dry_run=" + str(dry_run))
+    log(f"Starting OKX {version} scanner dry_run={dry_run}")
 
-    if dry_run:
-        scan = scan_top50()
-        public = strip_internal(scan)
-        summary = {
-            "mode": "dry-run",
-            "elapsed_sec": round(time.time() - started, 3),
-            "scan_elapsed_sec": public["elapsed_sec"],
-            "regime": public["regime"],
-            "btc_1h_move_pct": public["btc_1h_move_pct"],
-            "universe_size": len(public["universe"]),
-            "ready_count": len(public["ready"]),
-            "error_count": len(public["errors"]),
-            "ready": [
-                {
-                    "instId": row["instId"],
-                    "status": row.get("status"),
-                    "setup": row.get("setup"),
-                }
-                for row in public["ready"]
-            ],
-            "top_scores": [
-                {
-                    "instId": row.get("instId"),
-                    "status": row.get("status"),
-                    "score": (row.get("setup") or {}).get("composite_score"),
-                    "side": (row.get("setup") or {}).get("side"),
-                    "mode": (row.get("setup") or {}).get("mode"),
-                }
-                for row in public["results"][:10]
-            ],
-        }
-        with open(LAST_SCAN_PATH, "w", encoding="utf-8") as fh:
-            json.dump(json_safe({"summary": summary, "scan": public}), fh, ensure_ascii=True, indent=2)
+    from freshness import acquire_run_lock, mark_run_start, mark_run_success, release_run_lock
+    from scanner_config import toggle_live, toggle_shadow
+    from tracking import record_scan_candidates, update_followups
+
+    run_meta = mark_run_start()
+    if run_meta.get("gap_anomaly"):
         log(
-            "DRY-RUN complete universe={universe} ready={ready} errors={errors} elapsed={elapsed:.2f}s".format(
-                universe=summary["universe_size"],
-                ready=summary["ready_count"],
-                errors=summary["error_count"],
-                elapsed=summary["elapsed_sec"],
+            "SCAN_GAP_ANOMALY last_gap_sec={gap} last_success={prev}".format(
+                gap=run_meta.get("last_gap_sec"),
+                prev=run_meta.get("last_success_scan_at"),
             )
         )
-        print(json.dumps(json_safe(summary), ensure_ascii=True, indent=2))
-        if summary["universe_size"] < TOP_N:
-            log("Universe smaller than 50 after filters; continuing because market eligibility can vary")
-        if summary["error_count"] > 0:
-            log("Dry-run completed with per-symbol fetch errors")
-            return 1
-        if summary["scan_elapsed_sec"] >= 60:
-            log("Scan exceeded 60 seconds")
-            return 1
+    else:
+        log(
+            "Run timing last_success={prev} gap_sec={gap}".format(
+                prev=run_meta.get("last_success_scan_at"),
+                gap=run_meta.get("last_gap_sec"),
+            )
+        )
+
+    if not acquire_run_lock():
+        log("Skip run because another scanner execution still holds the concurrency lock")
         return 0
 
-    require_live_secrets()
-    state = load_state()
-    now = unix_ts()
-    state["signal_cooldowns"] = prune_cooldowns(state.get("signal_cooldowns") or {}, now)
-    state["alert_cooldowns"] = prune_cooldowns(state.get("alert_cooldowns") or {}, now)
+    try:
+        evaluator = make_evaluator(cfg)
+        if dry_run:
+            scan = scan_top50(evaluator)
+            public = strip_internal(scan)
+            summary = public_scan_summary(scan, version, started)
+            record_scan_candidates(public["results"], version, unix_ts(), extra={"dry_run": True})
+            with open(LAST_SCAN_PATH, "w", encoding="utf-8") as fh:
+                json.dump(json_safe({"summary": summary, "scan": public}), fh, ensure_ascii=True, indent=2)
+            log(
+                "DRY-RUN complete version={version} universe={universe} ready={ready} watch={watch} errors={errors} elapsed={elapsed:.2f}s".format(
+                    version=version,
+                    universe=summary["universe_size"],
+                    ready=summary["ready_count"],
+                    watch=summary["watch_count"],
+                    errors=summary["error_count"],
+                    elapsed=summary["elapsed_sec"],
+                )
+            )
+            print(json.dumps(json_safe(summary), ensure_ascii=True, indent=2))
+            if summary["universe_size"] < TOP_N:
+                log("Universe smaller than 50 after filters; continuing because market eligibility can vary")
+            if summary["error_count"] > 0:
+                log("Dry-run completed with per-symbol fetch errors")
+                return 1
+            limit = 90 if version == "V5-D" else 60
+            if summary["scan_elapsed_sec"] >= limit:
+                log(f"Scan exceeded {limit} seconds")
+                return 1
+            mark_run_success()
+            return 0
 
-    snapshot = fetch_private_snapshot()
-    log(
-        "Account snapshot usdt_eq={usdt:.4f} total_eq={total:.4f} positions={pos} pending_entries={pend}".format(
-            usdt=snapshot["equity"]["usdt_eq"],
-            total=snapshot["equity"]["total_eq"],
-            pos=len(snapshot["positions"]),
-            pend=len(snapshot["pending_entries"]),
+        require_live_secrets()
+        state = load_state()
+        now = unix_ts()
+        state["signal_cooldowns"] = prune_cooldowns(state.get("signal_cooldowns") or {}, now)
+        state["alert_cooldowns"] = prune_cooldowns(state.get("alert_cooldowns") or {}, now)
+        state.setdefault("signal_fingerprints", {})
+
+        snapshot = fetch_private_snapshot()
+        snapshot["strategy"] = version
+        log(
+            "Account snapshot positions={pos} pending_entries={pend}".format(
+                pos=len(snapshot["positions"]),
+                pend=len(snapshot["pending_entries"]),
+            )
         )
-    )
-    btc_move = public_btc_move()
-    watchdog = run_watchdog(state, snapshot, btc_move, dry_run=False)
-    held = {str(pos.get("instId")) for pos in snapshot["positions"]}
-    held.update(str(order.get("instId")) for order in snapshot["pending_entries"])
-    slots_used = len(snapshot["positions"]) + len(snapshot["pending_entries"])
+        btc_move = public_btc_move()
+        watchdog = run_watchdog(state, snapshot, btc_move, dry_run=False)
+        held = {str(pos.get("instId")) for pos in snapshot["positions"]}
+        held.update(str(order.get("instId")) for order in snapshot["pending_entries"])
+        slots_used = len(snapshot["positions"]) + len(snapshot["pending_entries"])
+        slots_full = slots_used >= MAX_SLOTS
 
-    scan_summary: dict[str, Any] | None = None
-    emitted = 0
-    if slots_used < MAX_SLOTS:
-        scan = scan_top50()
-        public = strip_internal(scan)
-        scan_summary = {
-            "regime": public["regime"],
-            "elapsed_sec": public["elapsed_sec"],
-            "ready_count": len(public["ready"]),
-            "error_count": len(public["errors"]),
-        }
-        for row in public["ready"]:
-            inst_id = row["instId"]
-            if inst_id in held:
-                continue
-            if cooldown_active(state.get("signal_cooldowns") or {}, inst_id, now):
-                continue
-            setup = row.get("setup") or {}
-            payload = {
-                "strategy": "V5-C",
-                "event": "NEW_SIGNAL",
-                "ts": now,
-                "instId": inst_id,
+        scan_summary: dict[str, Any] | None = None
+        emitted = 0
+        cooldown_sec = COOLDOWN_SEC
+        shadow_cooldown = 3600 if version == "V5-D" and toggle_shadow(cfg, "cooldown_60m") else None
+        if version == "V5-D" and toggle_live(cfg, "cooldown_60m"):
+            cooldown_sec = 3600
+
+        should_scan = True if version == "V5-D" else (not slots_full)
+        if should_scan:
+            if slots_full and version == "V5-D":
+                log(f"Slots full ({slots_used} >= {MAX_SLOTS}); continuing scan and suppressing new entry signals")
+            scan = scan_top50(evaluator)
+            public = strip_internal(scan)
+            scan_summary = {
+                "strategy": version,
                 "regime": public["regime"],
-                "setup": setup,
-                "indicators": row.get("indicators"),
-                "smart_money": row.get("smart_money"),
-                "spread_bps": row.get("spread_bps"),
-                "volume_usd": row.get("volume_usd"),
-                "equity": snapshot["equity"],
+                "elapsed_sec": public["elapsed_sec"],
+                "ready_count": len(public["ready"]),
+                "error_count": len(public["errors"]),
                 "slots_used": slots_used,
+                "gap_anomaly": bool(run_meta.get("gap_anomaly")),
             }
-            if send_webhook(payload, dry_run=False):
-                state.setdefault("signal_cooldowns", {})[inst_id] = now
-                emitted += 1
-    else:
-        log(f"Skip Top-50 scan because open_positions + pending_entry_orders = {slots_used} >= {MAX_SLOTS}")
+            price_map = {
+                str(row.get("instId")): {
+                    "last": float(row.get("last") or 0.0),
+                    "high": float(row.get("last") or 0.0),
+                    "low": float(row.get("last") or 0.0),
+                }
+                for row in public["results"]
+            }
+            update_followups(price_map, now)
+            for row in public["results"]:
+                row["notified"] = False
+            for row in public["ready"]:
+                inst_id = row["instId"]
+                if inst_id in held:
+                    row.setdefault("reject_reasons", []).append("already_held")
+                    continue
+                freshness = row.get("freshness") or {}
+                if version == "V5-D" and freshness and not freshness.get("fresh", True):
+                    row.setdefault("reject_reasons", []).append("stale_entry_blocked")
+                    log(f"Blocked stale entry signal inst={inst_id}")
+                    continue
+                sent, reason = maybe_emit_signal(
+                    state,
+                    row,
+                    public,
+                    version,
+                    now,
+                    slots_used,
+                    slots_full if version == "V5-D" else False,
+                    cooldown_sec,
+                    shadow_cooldown,
+                )
+                if sent:
+                    emitted += 1
+                elif reason == "shadow_cooldown_60m_would_allow":
+                    row["shadow_cooldown_60m"] = True
+                    log(f"Shadow 60m cooldown would allow inst={inst_id}; formal 120m still active")
+            record_scan_candidates(public["results"], version, now, extra={"slots_used": slots_used, "slots_full": slots_full})
+        else:
+            log(f"Skip Top-50 scan because open_positions + pending_entry_orders = {slots_used} >= {MAX_SLOTS}")
 
-    save_state(state)
-    log(
-        "Live run complete watchdog_positions={pos} pending={pend} signals={sig} elapsed={elapsed:.2f}s".format(
-            pos=watchdog["open_positions"],
-            pend=watchdog["pending_entries"],
-            sig=emitted,
-            elapsed=time.time() - started,
+        save_state(state)
+        mark_run_success()
+        log(
+            "Live run complete version={ver} watchdog_positions={pos} pending={pend} signals={sig} elapsed={elapsed:.2f}s".format(
+                ver=version,
+                pos=watchdog["open_positions"],
+                pend=watchdog["pending_entries"],
+                sig=emitted,
+                elapsed=time.time() - started,
+            )
         )
-    )
-    if scan_summary:
-        log("Scan summary " + json.dumps(scan_summary, ensure_ascii=True))
-    return 0
+        if scan_summary:
+            log("Scan summary " + json.dumps(scan_summary, ensure_ascii=True))
+        return 0
+    finally:
+        release_run_lock()
 
 
 if __name__ == "__main__":

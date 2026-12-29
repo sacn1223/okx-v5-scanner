@@ -1,0 +1,41 @@
+{
+  "scanner_version": "V5-D",
+  "comment": "Set scanner_version to V5-C to restore the control group. Relaxed V5-D parameters default to shadow (observe/log only).",
+  "toggles": {
+    "mode_c": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "Mode C early pullback watch. Spec: observe and backtest first."
+    },
+    "rsi_relaxed": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "Relaxed 1H/15M RSI ranges. Formal V5-D keeps V5-C RSI gates."
+    },
+    "adx_weak_observe": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "ADX 15-18 weak-trend watch. Formal still treats ADX<18 as chop."
+    },
+    "bb_squeeze_watch": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "ADX<18 + BB squeeze becomes watch instead of hard reject."
+    },
+    "rr_observe_tier": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "Observation RR: TP1>=0.9R and main>=2.0R."
+    },
+    "cooldown_60m": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "60-minute same-symbol cooldown comparison. Formal stays 120 minutes."
+    },
+    "retest_bars_2_6": {
+      "enabled": true,
+      "apply": "shadow",
+      "comment": "Mode B retest lookback expanded from the original narrow window to bars 2-6."
+    }
+  }
+}
