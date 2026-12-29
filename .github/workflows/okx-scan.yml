@@ -1,9 +1,14 @@
-name: OKX V5-C Scan
+name: OKX V5-D Scan
 
 on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Public scan only; no private OKX calls and no webhooks"
+        type: boolean
+        default: false
 
 concurrency:
   group: okx-v5-scan
@@ -11,6 +16,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   scan:
@@ -35,13 +41,63 @@ jobs:
         id: cache_ts
         run: echo "ts=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore daemon state
+      - name: Restore daemon and tracking state
         uses: actions/cache@v4
         with:
-          path: state/daemon_state.json
+          path: |
+            state/daemon_state.json
+            state/signal_ledger.jsonl
+            state/signal_followups.jsonl
+            state/signal_index.json
+            state/run_meta.json
           key: okx-v5-state-${{ steps.cache_ts.outputs.ts }}-${{ github.run_id }}
           restore-keys: |
             okx-v5-state-
+
+      - name: Restore tracking ledger from latest artifact if cache missed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f state/signal_ledger.jsonl ]; then
+            echo "Ledger cache miss; trying latest artifact"
+            python3 - <<'PY'
+          import io, json, os, zipfile, urllib.request
+          token = os.environ.get("GH_TOKEN") or ""
+          repo = os.environ.get("GITHUB_REPOSITORY") or ""
+          if not token or not repo:
+              raise SystemExit(0)
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/artifacts?name=okx-v5-signal-ledger&per_page=5",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print("artifact list skipped:", type(exc).__name__)
+              raise SystemExit(0)
+          arts = [a for a in payload.get("artifacts") or [] if not a.get("expired")]
+          if not arts:
+              print("no ledger artifact found")
+              raise SystemExit(0)
+          art = arts[0]
+          dl = urllib.request.Request(
+              art["archive_download_url"],
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(dl, timeout=30) as resp:
+                  blob = resp.read()
+              with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+                  zf.extractall("state")
+              print("restored ledger artifact", art.get("id"))
+          except Exception as exc:
+              print("artifact download skipped:", type(exc).__name__)
+          PY
+          fi
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
 
       - name: Run read-only scanner
         env:
@@ -50,4 +106,22 @@ jobs:
           OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
-        run: python3 scanner.py
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            python3 scanner.py --dry-run
+          else
+            python3 scanner.py
+          fi
+
+      - name: Upload tracking ledger artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-v5-signal-ledger
+          path: |
+            state/signal_ledger.jsonl
+            state/signal_followups.jsonl
+            state/signal_index.json
+            state/run_meta.json
+          if-no-files-found: ignore
+          retention-days: 90

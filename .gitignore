@@ -1,4 +1,8 @@
-state/*.json
+state/
 last_scan.json
 __pycache__/
 .env
+data/
+# keep summarized results in docs/; raw json can be regenerated
+backtest_results.json
+.pytest_cache/
