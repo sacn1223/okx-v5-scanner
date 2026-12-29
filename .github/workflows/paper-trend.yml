@@ -1,0 +1,64 @@
+name: Paper Trend Tracker
+
+on:
+  schedule:
+    - cron: "20 0 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: paper-trend
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Unit tests
+        run: python3 -m unittest tests.test_paper_trend -v
+
+      - name: Restore paper ledger branch
+        run: |
+          git fetch origin paper-ledger || true
+          if git rev-parse --verify origin/paper-ledger >/dev/null 2>&1; then
+            git checkout origin/paper-ledger -- paper || true
+          fi
+          mkdir -p paper
+
+      - name: Run public paper tracker
+        run: python3 paper_trend.py
+
+      - name: Commit ledger to paper-ledger
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse --verify origin/paper-ledger >/dev/null 2>&1; then
+            git checkout -B paper-ledger origin/paper-ledger
+          else
+            git checkout --orphan paper-ledger
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          mkdir -p paper
+          git checkout "${GITHUB_SHA}" -- paper_trend.py >/dev/null 2>&1 || true
+          # Keep only paper artifacts on the ledger branch.
+          git add -f paper/trend_ledger.jsonl paper/summary.json paper/trend_state.json
+          if git diff --cached --quiet; then
+            echo "No ledger changes"
+            exit 0
+          fi
+          git commit -m "Update paper trend ledger"
+          git push origin paper-ledger

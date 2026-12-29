@@ -156,10 +156,11 @@ def _first_hit(side: str, high: float, low: float, stop: float, tp1: float, tp_m
         return "ambiguous"
     if hit_stop:
         return "stop"
-    if hit_main:
-        return "tp_main"
+    # Plan A / tracking first target is TP1 even if TP2 printed on the same bar.
     if hit_tp1:
         return "tp1"
+    if hit_main:
+        return "tp_main"
     return None
 
 
@@ -182,20 +183,31 @@ def apply_candle_path(item: dict[str, Any], candles: list[dict[str, float]]) -> 
             bar_mae = ((entry - low) / risk) if side == "long" else ((high - entry) / risk)
             mfe_r = bar_mfe if mfe_r is None else max(float(mfe_r), bar_mfe)
             mae_r = bar_mae if mae_r is None else max(float(mae_r), bar_mae)
-        if item.get("fill_state") == "unfilled":
-            # Signal tracking treats the first completed path bar as a simulated fill marker only.
+        if item.get("fill_state") in {None, "unfilled"}:
+            # Simulated fill is the first completed path bar open. Real fills stay untouched.
+            fill_px = bar.get("open")
+            if fill_px is None:
+                item["data_gap"] = True
+                item["gap_reason"] = "missing_open_no_invented_price"
+                continue
             item["fill_state"] = "simulated"
             item["filled"] = True
             item["fill_ts"] = ts
-            item["fill_px"] = float(bar.get("open") or bar.get("close") or entry)
+            item["fill_px"] = float(fill_px)
         if item.get("first_exit"):
             item["post_exit_high"] = high
             item["post_exit_low"] = low
+            continue
+        # Never score TP/SL from prices printed before the simulated fill.
+        if item.get("fill_ts") is not None and ts < int(item.get("fill_ts") or 0):
             continue
         hit = _first_hit(side, high, low, stop, tp1, tp_main) if stop and tp1 and tp_main else None
         if hit:
             item["first_exit"] = hit
             item["first_exit_ts"] = ts
+            if hit == "ambiguous":
+                item["r_conservative"] = -1.0
+                item["r_optimistic"] = abs(tp1 - entry) / risk if risk else None
     item["mfe_r"] = None if mfe_r is None else round(float(mfe_r), 4)
     item["mae_r"] = None if mae_r is None else round(float(mae_r), 4)
     return item
@@ -225,8 +237,10 @@ def update_followups(
             apply_candle_path(item, fresh)
             if fresh:
                 item["last_path_ts"] = int(fresh[-1]["ts"])
+        elif inst not in price_map and (item.get("fill_state") or "unfilled") == "unfilled":
+            item["fill_state"] = "unfilled"
         px = price_map.get(inst) or {}
-        last = float(px.get("last") or 0.0)
+        last = float(px.get("last") or 0.0) if px else 0.0
         side = str(item.get("side") or "long")
         entry = float(item.get("entry") or 0.0)
         stop = float(item.get("stop") or 0.0)

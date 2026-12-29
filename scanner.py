@@ -291,12 +291,17 @@ def parse_candles(rows: list[Any]) -> dict[str, np.ndarray]:
     }
 
 
-def completed_view(candles: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+def completed_view(candles: dict[str, np.ndarray], bar_ms: int | None = None, now_ms: int | None = None) -> dict[str, np.ndarray]:
     confirm = candles["confirm"]
+    ts = candles.get("ts")
     if confirm.size == 0:
-        return candles
-    mask = confirm >= 1.0
-    if int(mask.sum()) >= 55:
+        mask = np.ones(candles["c"].shape, dtype=bool)
+    else:
+        mask = confirm >= 1.0
+    if bar_ms and ts is not None and ts.size:
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        mask = mask & ((ts + int(bar_ms)) <= now_ms)
+    if int(mask.sum()) >= 1:
         return {k: v[mask] for k, v in candles.items()}
     if candles["c"].size > 1:
         return {k: v[:-1] for k, v in candles.items()}
@@ -499,8 +504,8 @@ def liquidity_sweep(high: np.ndarray, low: np.ndarray, close: np.ndarray, suppor
     return {"swept_low": swept_low, "swept_high": swept_high}
 
 
-def analyze_tf(candles_raw: dict[str, np.ndarray], vwap_bars: int) -> dict[str, Any]:
-    candles = completed_view(candles_raw)
+def analyze_tf(candles_raw: dict[str, np.ndarray], vwap_bars: int, bar_ms: int | None = None) -> dict[str, Any]:
+    candles = completed_view(candles_raw, bar_ms=bar_ms)
     close, high, low, vol = candles["c"], candles["h"], candles["l"], candles["vol"]
     out: dict[str, Any] = {"bars": int(close.size)}
     if close.size < 55:
@@ -1150,9 +1155,9 @@ def evaluate_symbol(market: dict[str, Any], regime: str) -> dict[str, Any]:
     h4_raw = fetch_candles(inst_id, "4H", 120)
     h1_raw = fetch_candles(inst_id, "1H", 168)
     m15_raw = fetch_candles(inst_id, "15m", 192)
-    h4 = analyze_tf(h4_raw, 6)
-    h1 = analyze_tf(h1_raw, 24)
-    m15 = analyze_tf(m15_raw, 96)
+    h4 = analyze_tf(h4_raw, 6, bar_ms=4 * 60 * 60 * 1000)
+    h1 = analyze_tf(h1_raw, 24, bar_ms=60 * 60 * 1000)
+    m15 = analyze_tf(m15_raw, 96, bar_ms=15 * 60 * 1000)
     sm = {
         "top_acct_ls": latest_ratio("/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader", inst_id),
         "top_pos_ls": latest_ratio("/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader", inst_id),
@@ -1327,9 +1332,9 @@ def scan_top50(evaluator: Any | None = None) -> dict[str, Any]:
     started = time.time()
     universe = discover_top50()
     log(f"Top-50 universe size={len(universe)}")
-    btc_h4 = analyze_tf(fetch_candles("BTC-USDT-SWAP", "4H", 120), 6)
+    btc_h4 = analyze_tf(fetch_candles("BTC-USDT-SWAP", "4H", 120), 6, bar_ms=4 * 60 * 60 * 1000)
     btc_h1_raw = fetch_candles("BTC-USDT-SWAP", "1H", 168)
-    btc_h1 = analyze_tf(btc_h1_raw, 24)
+    btc_h1 = analyze_tf(btc_h1_raw, 24, bar_ms=60 * 60 * 1000)
     regime = detect_regime(btc_h4, btc_h1)
     btc_move = 0.0
     if btc_h1_raw["c"].size:
@@ -1359,6 +1364,8 @@ def scan_top50(evaluator: Any | None = None) -> dict[str, Any]:
         "elapsed_sec": round(elapsed, 3),
         "regime": regime,
         "btc_1h_move_pct": round(btc_move, 4),
+        "btc_h4": {k: btc_h4.get(k) for k in ("ok", "close", "ema20", "ema50", "adx", "atr", "trend", "bb_width", "bb_squeeze", "bb_expansion", "vol_ratio")},
+        "btc_h1": {k: btc_h1.get(k) for k in ("ok", "close", "ema20", "ema50", "adx", "atr", "trend", "bb_width", "bb_squeeze", "bb_expansion", "vol_ratio")},
         "universe": [row["instId"] for row in universe],
         "results": results,
         "ready": ready,
@@ -1702,7 +1709,7 @@ def run_watchdog(state: dict[str, Any], snapshot: dict[str, Any], btc_move: floa
 
 
 def public_btc_move() -> float:
-    candles = fetch_candles("BTC-USDT-SWAP", "1H", 3)
+    candles = completed_view(fetch_candles("BTC-USDT-SWAP", "1H", 3), bar_ms=60 * 60 * 1000)
     if candles["c"].size == 0:
         return 0.0
     open_px = float(candles["o"][-1])
@@ -1889,10 +1896,7 @@ def main() -> int:
             try:
                 import v5e
 
-                regime_label = v5e.classify_regime(
-                    {"ok": True, "trend": "bull" if public["regime"] in {"bullish", "bullish_4h_pullback"} else ("bear" if public["regime"] in {"bearish", "bearish_4h_bounce"} else "mixed")},
-                    {"ok": True, "trend": "mixed", "adx": 20, "atr": 1, "close": 1, "bb_expansion": False},
-                )
+                regime_label = v5e.classify_regime(scan.get("btc_h4") or {}, scan.get("btc_h1") or {})
                 public["results"] = [v5e.annotate_shadow(row, cfg, regime_label) for row in public["results"]]
                 shadow_n = v5e.record_shadow_scan(public["results"], regime_label, unix_ts())
                 log(f"V5-E shadow recorded rows={shadow_n} formal_ready={len(public['ready'])}")
@@ -1997,10 +2001,7 @@ def main() -> int:
             try:
                 import v5e
 
-                btc_regime = v5e.classify_regime(
-                    {"ok": True, "trend": "bull" if public["regime"] in {"bullish", "bullish_4h_pullback"} else ("bear" if public["regime"] in {"bearish", "bearish_4h_bounce"} else "mixed")},
-                    {"ok": True, "trend": "mixed", "adx": 20, "atr": 1, "close": 1, "bb_expansion": False},
-                )
+                btc_regime = v5e.classify_regime(scan.get("btc_h4") or {}, scan.get("btc_h1") or {})
                 public["results"] = [v5e.annotate_shadow(row, cfg, btc_regime) for row in public["results"]]
                 shadow_n = v5e.record_shadow_scan(public["results"], btc_regime, now)
                 log(f"V5-E shadow recorded rows={shadow_n} formal_ready={len(public['ready'])}")
