@@ -37,5 +37,17 @@
       "apply": "shadow",
       "comment": "Mode B retest lookback expanded from the original narrow window to bars 2-6."
     }
+  },
+  "v5e": {
+    "waiting_entry": {"enabled": true, "apply": "shadow", "max_wait_min": 30},
+    "scoring_g2": {"enabled": true, "apply": "shadow"},
+    "scoring_g3": {"enabled": true, "apply": "shadow"},
+    "scoring_g4": {"enabled": true, "apply": "shadow"},
+    "regime": {"enabled": true, "apply": "shadow"},
+    "exit_b": {"enabled": true, "apply": "shadow"},
+    "exit_c": {"enabled": false, "apply": "disabled"},
+    "exit_d": {"enabled": false, "apply": "disabled"},
+    "risk_sim": {"enabled": true, "apply": "shadow"},
+    "stage2_tracking": {"enabled": true, "apply": "shadow"}
   }
 }

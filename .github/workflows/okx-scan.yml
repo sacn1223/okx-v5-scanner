@@ -50,6 +50,7 @@ jobs:
             state/signal_followups.jsonl
             state/signal_index.json
             state/run_meta.json
+            state/v5e_shadow.jsonl
           key: okx-v5-state-${{ steps.cache_ts.outputs.ts }}-${{ github.run_id }}
           restore-keys: |
             okx-v5-state-
@@ -123,5 +124,6 @@ jobs:
             state/signal_followups.jsonl
             state/signal_index.json
             state/run_meta.json
+            state/v5e_shadow.jsonl
           if-no-files-found: ignore
           retention-days: 90

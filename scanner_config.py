@@ -19,9 +19,23 @@ DEFAULT_TOGGLES: dict[str, dict[str, Any]] = {
     "retest_bars_2_6": {"enabled": True, "apply": "shadow"},
 }
 
+DEFAULT_V5E: dict[str, dict[str, Any]] = {
+    "waiting_entry": {"enabled": True, "apply": "shadow", "max_wait_min": 30},
+    "scoring_g2": {"enabled": True, "apply": "shadow"},
+    "scoring_g3": {"enabled": True, "apply": "shadow"},
+    "scoring_g4": {"enabled": True, "apply": "shadow"},
+    "regime": {"enabled": True, "apply": "shadow"},
+    "exit_b": {"enabled": True, "apply": "shadow"},
+    "exit_c": {"enabled": False, "apply": "disabled"},
+    "exit_d": {"enabled": False, "apply": "disabled"},
+    "risk_sim": {"enabled": True, "apply": "shadow"},
+    "stage2_tracking": {"enabled": True, "apply": "shadow"},
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "scanner_version": "V5-D",
     "toggles": deepcopy(DEFAULT_TOGGLES),
+    "v5e": deepcopy(DEFAULT_V5E),
 }
 
 
@@ -44,6 +58,21 @@ def load_config(path: str | None = None) -> dict[str, Any]:
                 cfg["scanner_version"] = "V5-C"
             else:
                 cfg["scanner_version"] = "V5-D"
+            v5e_in = raw.get("v5e") or {}
+            if isinstance(v5e_in, dict):
+                for name, default in DEFAULT_V5E.items():
+                    item = v5e_in.get(name, default)
+                    if isinstance(item, dict):
+                        apply = str(item.get("apply") or default["apply"]).strip().lower()
+                        if apply not in {"disabled", "shadow", "live"}:
+                            apply = "shadow"
+                        # Never auto-promote: live must be explicit.
+                        cfg["v5e"][name] = {
+                            "enabled": bool(item.get("enabled", default["enabled"])),
+                            "apply": apply,
+                        }
+                        if "max_wait_min" in default:
+                            cfg["v5e"][name]["max_wait_min"] = int(item.get("max_wait_min") or default["max_wait_min"])
             incoming = raw.get("toggles") or {}
             if isinstance(incoming, dict):
                 for name, default in DEFAULT_TOGGLES.items():
