@@ -9,6 +9,10 @@ on:
         description: "Public scan only; no private OKX calls and no webhooks"
         type: boolean
         default: false
+      trail_dry_run:
+        description: "Cloud trailing-stop backup: evaluate only, never amend stops"
+        type: boolean
+        default: false
 
 concurrency:
   group: okx-v5-scan
@@ -129,3 +133,59 @@ jobs:
             state/stage2_decisions.jsonl
           if-no-files-found: ignore
           retention-days: 90
+
+  # Cloud backup of the profit-protection trailing stop (local daemon profit_trail.py).
+  # Separate job: its failures never affect the scan job. Only tightens existing
+  # exchange SL triggers on bot positions; never opens, closes, places or cancels.
+  cloud-trail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cloud trail unit tests (mocked)
+        run: python3 -m unittest tests.test_cloud_trail -v
+
+      - name: Build trail cache timestamp
+        id: trail_ts
+        run: echo "ts=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cloud trail state
+        uses: actions/cache/restore@v4
+        with:
+          path: cloud_trail_state/cloud_trail_state.json
+          key: okx-cloud-trail-${{ steps.trail_ts.outputs.ts }}-${{ github.run_id }}
+          restore-keys: |
+            okx-cloud-trail-
+
+      - name: Run cloud trailing-stop backup
+        env:
+          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
+          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
+          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          CLOUD_TRAIL_STATE: cloud_trail_state/cloud_trail_state.json
+          TRAIL_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.trail_dry_run }}
+        run: |
+          set +x
+          mkdir -p cloud_trail_state
+          if [ "$TRAIL_DRY_RUN" = "true" ]; then
+            python3 cloud_trail.py --dry-run
+          else
+            python3 cloud_trail.py
+          fi
+
+      - name: Save cloud trail state
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.trail_dry_run) }}
+        uses: actions/cache/save@v4
+        with:
+          path: cloud_trail_state/cloud_trail_state.json
+          key: okx-cloud-trail-${{ steps.trail_ts.outputs.ts }}-${{ github.run_id }}

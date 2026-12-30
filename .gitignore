@@ -10,3 +10,4 @@ optimize_results.json
 zoo_results.json
 paper/
 .pytest_cache/
+cloud_trail_state/
