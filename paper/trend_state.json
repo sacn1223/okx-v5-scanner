@@ -1,0 +1,71 @@
+{
+  "closed": [],
+  "gaps": [],
+  "last_close_ms": 1798560000000,
+  "positions": {
+    "S1a|BNB-USDT-SWAP": {
+      "bars_held": 0,
+      "coin": "BNB-USDT-SWAP",
+      "entry": 457.78,
+      "entry_ms": 1798560000000,
+      "side": "short",
+      "stop": null,
+      "strategy": "S1a"
+    },
+    "S1a|BTC-USDT-SWAP": {
+      "bars_held": 0,
+      "coin": "BTC-USDT-SWAP",
+      "entry": 48257.3,
+      "entry_ms": 1798560000000,
+      "side": "short",
+      "stop": null,
+      "strategy": "S1a"
+    },
+    "S1a|DOGE-USDT-SWAP": {
+      "bars_held": 0,
+      "coin": "DOGE-USDT-SWAP",
+      "entry": 0.04609,
+      "entry_ms": 1798560000000,
+      "side": "short",
+      "stop": null,
+      "strategy": "S1a"
+    },
+    "S1a|ETH-USDT-SWAP": {
+      "bars_held": 0,
+      "coin": "ETH-USDT-SWAP",
+      "entry": 1543.98,
+      "entry_ms": 1798560000000,
+      "side": "short",
+      "stop": null,
+      "strategy": "S1a"
+    },
+    "S1a|SOL-USDT-SWAP": {
+      "bars_held": 0,
+      "coin": "SOL-USDT-SWAP",
+      "entry": 59.58,
+      "entry_ms": 1798560000000,
+      "side": "short",
+      "stop": null,
+      "strategy": "S1a"
+    },
+    "S1a|XRP-USDT-SWAP": {
+      "bars_held": 0,
+      "coin": "XRP-USDT-SWAP",
+      "entry": 0.7492,
+      "entry_ms": 1798560000000,
+      "side": "short",
+      "stop": null,
+      "strategy": "S1a"
+    }
+  },
+  "s1a_anchor_close_ms": 1798560000000,
+  "seen": [
+    "open|S1a|BNB-USDT-SWAP|1798560000000",
+    "open|S1a|BTC-USDT-SWAP|1798560000000",
+    "open|S1a|DOGE-USDT-SWAP|1798560000000",
+    "open|S1a|ETH-USDT-SWAP|1798560000000",
+    "open|S1a|SOL-USDT-SWAP|1798560000000",
+    "open|S1a|XRP-USDT-SWAP|1798560000000"
+  ],
+  "start_date": "2026-12-29"
+}
