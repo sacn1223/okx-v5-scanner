@@ -1,6 +1,6 @@
 {
   "gaps": [],
-  "last_updated": "2026-12-30T01:20:15Z",
+  "last_updated": "2026-12-31T01:16:43Z",
   "note": "Paper tracking only. No orders, no webhooks, no account data.",
   "start_date": "2026-12-29",
   "strategies": {
@@ -10,58 +10,58 @@
       "mdd": 0.0,
       "open_positions": [
         {
+          "coin": "BNB-USDT-SWAP",
+          "entry": 457.78,
+          "id": "S1a|BNB-USDT-SWAP",
+          "mark": 474.57,
+          "side": "short",
+          "strategy": "S1a",
+          "unrealized_pct": -0.036677
+        },
+        {
           "coin": "BTC-USDT-SWAP",
           "entry": 48257.3,
           "id": "S1a|BTC-USDT-SWAP",
-          "mark": 48055.0,
+          "mark": 51505.6,
           "side": "short",
           "strategy": "S1a",
-          "unrealized_pct": 0.004192
-        },
-        {
-          "coin": "ETH-USDT-SWAP",
-          "entry": 1543.98,
-          "id": "S1a|ETH-USDT-SWAP",
-          "mark": 1538.32,
-          "side": "short",
-          "strategy": "S1a",
-          "unrealized_pct": 0.003666
-        },
-        {
-          "coin": "SOL-USDT-SWAP",
-          "entry": 59.58,
-          "id": "S1a|SOL-USDT-SWAP",
-          "mark": 59.4,
-          "side": "short",
-          "strategy": "S1a",
-          "unrealized_pct": 0.003021
-        },
-        {
-          "coin": "XRP-USDT-SWAP",
-          "entry": 0.7492,
-          "id": "S1a|XRP-USDT-SWAP",
-          "mark": 0.7495,
-          "side": "short",
-          "strategy": "S1a",
-          "unrealized_pct": -0.0004
+          "unrealized_pct": -0.067312
         },
         {
           "coin": "DOGE-USDT-SWAP",
           "entry": 0.04609,
           "id": "S1a|DOGE-USDT-SWAP",
-          "mark": 0.04623,
+          "mark": 0.04814,
           "side": "short",
           "strategy": "S1a",
-          "unrealized_pct": -0.003038
+          "unrealized_pct": -0.044478
         },
         {
-          "coin": "BNB-USDT-SWAP",
-          "entry": 457.78,
-          "id": "S1a|BNB-USDT-SWAP",
-          "mark": 456.52,
+          "coin": "ETH-USDT-SWAP",
+          "entry": 1543.98,
+          "id": "S1a|ETH-USDT-SWAP",
+          "mark": 1649.36,
           "side": "short",
           "strategy": "S1a",
-          "unrealized_pct": 0.002752
+          "unrealized_pct": -0.068252
+        },
+        {
+          "coin": "SOL-USDT-SWAP",
+          "entry": 59.58,
+          "id": "S1a|SOL-USDT-SWAP",
+          "mark": 61.73,
+          "side": "short",
+          "strategy": "S1a",
+          "unrealized_pct": -0.036086
+        },
+        {
+          "coin": "XRP-USDT-SWAP",
+          "entry": 0.7492,
+          "id": "S1a|XRP-USDT-SWAP",
+          "mark": 0.7751,
+          "side": "short",
+          "strategy": "S1a",
+          "unrealized_pct": -0.03457
         }
       ],
       "pooled_pf": null,
